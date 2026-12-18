@@ -207,6 +207,7 @@ function migrate() {
   dropColumn("accounts", "scopes");
   dropColumn("accounts", "device_id_override");
   db.exec("CREATE INDEX IF NOT EXISTS idx_request_log_api_key_ts ON request_log(api_key_id, ts);");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sticky_sessions_updated_at ON sticky_sessions(updated_at);");
 }
 
 migrate();

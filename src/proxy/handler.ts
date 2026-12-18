@@ -9,7 +9,20 @@ import {
 } from "../anthropic/headers";
 import { getValidAccessToken } from "../anthropic/token-manager";
 import { isStrategyName, selectAccount } from "../balancer/strategies";
-import { isAvailable, toState, type AccountState, type StrategyName } from "../balancer/types";
+import {
+  ACTIVE_SESSION_WINDOW_MS,
+  accountLoads,
+  beginSessionRequest,
+  noteSessionAssigned,
+  type AccountLoad,
+} from "../balancer/load";
+import {
+  isAvailable,
+  toState,
+  type AccountState,
+  type StrategyName,
+  type StrategyOptions,
+} from "../balancer/types";
 import { bumpRequestCount, listAccounts, updateAccount, type Account } from "../db/accounts";
 import { apiKeyBlocksModel, validateApiKeySecret, type ApiKey } from "../db/api-keys";
 import { getSettings, type Settings } from "../db/settings";
@@ -20,6 +33,7 @@ import {
   bindStickyClientDeviceId,
   claimPendingSticky,
   getStickyIdentity,
+  listRecentStickySessions,
   promotePendingSticky,
   touchSticky,
   type StickyIdentityBinding,
@@ -144,11 +158,7 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
   // Checked before any account or sticky work so a refused request never
   // claims a session home.
   if (proxyAuth.apiKey && apiKeyBlocksModel(proxyAuth.apiKey, model)) return modelBlocked(model);
-  let accounts = listAccounts();
-  if (proxyAuth.apiKey?.account_scope_enabled === 1) {
-    const assigned = new Set(proxyAuth.apiKey.assigned_account_ids);
-    accounts = accounts.filter((account) => assigned.has(account.id));
-  }
+  const accounts = listAccountsFor(proxyAuth.apiKey);
   const sessionId = stickyKey.slice("sid:".length);
   const hasDeviceIdSignal = req.headers.has(DEVICE_ID_HEADER) || bodySignals.hasDeviceId;
   let stickyPinnedId = stickyBinding?.accountId ?? null;
@@ -164,7 +174,15 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
   if (egressIpByAccount) {
     const resolvable = ordered.filter((account) => egressIpByAccount.has(account.id));
     if (ordered.length > 0 && resolvable.length === 0) return serverPublicIpUnavailable();
-    ordered = resolvable;
+    // Placement load may have moved while the lookup was pending (concurrent
+    // new chats), so order again before claiming instead of reusing a stale pick.
+    if (!stickyPinnedId) {
+      ordered = orderAccounts(listAccountsFor(proxyAuth.apiKey), settings, stickyKey, stickyPinnedId, Date.now())
+        .filter((account) => egressIpByAccount.has(account.id));
+      if (ordered.length === 0) ordered = resolvable;
+    } else {
+      ordered = resolvable;
+    }
   }
 
   // Every new session starts pending. This pins preflights without allowing a
@@ -177,6 +195,7 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
       deviceValidation.clientDeviceId,
     );
     if (stickyBinding.status === "blocked") return sessionBlocked();
+    if (stickyBinding.accountId === ordered[0].id) noteSessionAssigned(ordered[0].id, now);
     stickyPinnedId = stickyBinding.accountId;
     ordered = orderAccounts(accounts, settings, stickyKey, stickyPinnedId, now);
     if (egressIpByAccount) ordered = ordered.filter((account) => egressIpByAccount.has(account.id));
@@ -245,23 +264,32 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
     const deviceId = accountDeviceId(account.id);
     if (hasDeviceIdSignal && !deviceId) return accountDeviceIdentityMissing(account);
 
-    const res = await attempt(account, req, url, bodyBuf, settings, {
-      method: req.method,
-      path: `${url.pathname}${url.search}`,
-      model,
-      apiKeyId: proxyAuth.apiKey?.id ?? null,
-      failoverAttempt,
-      parsedBody,
-      bodySignals,
-      accountUuid,
-      deviceId,
-      serverPublicIp: egressIpByAccount?.get(account.id) ?? null,
-      sessionId,
-      fastModeDisabled: account.fast_mode_disabled === 1,
-      wantsStream: isRecord(parsedBody) && parsedBody.stream === true,
-      rawRequest,
-    });
+    // Registered before the first await so concurrent new chats see this one.
+    const release = beginSessionRequest(stickyKey, account.id, Date.now());
+    let res: Response | null;
+    try {
+      res = await attempt(account, req, url, bodyBuf, settings, {
+        method: req.method,
+        path: `${url.pathname}${url.search}`,
+        model,
+        apiKeyId: proxyAuth.apiKey?.id ?? null,
+        failoverAttempt,
+        parsedBody,
+        bodySignals,
+        accountUuid,
+        deviceId,
+        serverPublicIp: egressIpByAccount?.get(account.id) ?? null,
+        sessionId,
+        fastModeDisabled: account.fast_mode_disabled === 1,
+        wantsStream: isRecord(parsedBody) && parsedBody.stream === true,
+        rawRequest,
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
     if (res === null) {
+      release();
       // Stop immediately when the client is already gone.
       if (req.signal.aborted) return new Response(null, { status: 499 });
       failoverAttempt += 1;
@@ -272,7 +300,7 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
     touchSticky(stickyKey, Date.now());
     maybeRollSession(account, settings, Date.now());
     bumpRequestCount(account.id, Date.now());
-    return res;
+    return releaseWhenBodyEnds(res, release);
   }
 
   return poolExhausted(exhaustedAccounts, now);
@@ -551,7 +579,9 @@ function orderAccounts(
   now: number,
 ): Account[] {
   const byId = new Map(accounts.map((a) => [a.id, a]));
-  const states = accounts.map((account) => toState(account, now));
+  // Live load only matters for placing a new chat; pinned chats skip the query.
+  const loads = stickyKey && stickyPinnedId ? new Map<string, AccountLoad>() : currentAccountLoads(now);
+  const states = accounts.map((account) => toState(account, now, loads.get(account.id)));
   const available = states.filter((s) => isAvailable(s, now));
   if (available.length === 0) return [];
 
@@ -581,9 +611,10 @@ function orderAccounts(
     }
   }
   const strategy = isStrategyName(settings.strategy) ? settings.strategy : "priority";
+  const options: StrategyOptions = { drainSessionTarget: settings.drainSessionTarget };
   const chosen = [
-    ...strategyOrder(pool.filter((s) => !saturated.has(s.id)), strategy, now),
-    ...strategyOrder(pool.filter((s) => saturated.has(s.id)), strategy, now),
+    ...strategyOrder(pool.filter((s) => !saturated.has(s.id)), strategy, now, options),
+    ...strategyOrder(pool.filter((s) => saturated.has(s.id)), strategy, now, options),
   ];
   for (const s of chosen) {
     const account = byId.get(s.id);
@@ -592,16 +623,62 @@ function orderAccounts(
   return result;
 }
 
-function strategyOrder(pool: AccountState[], strategy: StrategyName, now: number): AccountState[] {
+function strategyOrder(
+  pool: AccountState[],
+  strategy: StrategyName,
+  now: number,
+  options: StrategyOptions,
+): AccountState[] {
   const chosen: AccountState[] = [];
   let remaining = [...pool];
   while (remaining.length > 0) {
-    const pick = selectAccount(strategy, remaining, now);
+    const pick = selectAccount(strategy, remaining, now, options);
     if (!pick) break;
     chosen.push(pick);
     remaining = remaining.filter((s) => s.id !== pick.id);
   }
   return chosen;
+}
+
+function listAccountsFor(apiKey: ApiKey | null | undefined): Account[] {
+  const accounts = listAccounts();
+  if (apiKey?.account_scope_enabled !== 1) return accounts;
+  const assigned = new Set(apiKey.assigned_account_ids);
+  return accounts.filter((account) => assigned.has(account.id));
+}
+
+function currentAccountLoads(now: number): Map<string, AccountLoad> {
+  return accountLoads(now, listRecentStickySessions(now - ACTIVE_SESSION_WINDOW_MS));
+}
+
+/** Keep the request counted as in flight until its body is fully delivered or dropped. */
+function releaseWhenBodyEnds(res: Response, release: () => void): Response {
+  if (!res.body) {
+    release();
+    return res;
+  }
+  const reader = res.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          release();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        release();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      release();
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
 }
 
 function maybeRollSession(account: Account, settings: Settings, now: number): void {

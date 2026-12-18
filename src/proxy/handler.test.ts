@@ -21,6 +21,7 @@ const { handleProxy: handleProxyRequest } = await import("./handler");
 const { seedAccountCredentials } = await import("../testing/seed-credentials");
 const { accountConfigDir } = await import("../anthropic/account-config");
 const { resetServerPublicIpCacheForTests } = await import("../server-public-ip");
+const { accountLoads } = await import("../balancer/load");
 
 const installedVersion = installedClaudeVersion();
 if (!installedVersion) throw new Error("Claude Code test dependency is missing");
@@ -1145,6 +1146,152 @@ describe("handleProxy", () => {
       const logs = listRequests({ limit: 10, offset: 0, search: "claude-draining-old" });
       expect(logs.entries[0]?.account_id).toBe(draining.id);
     } finally {
+      restore();
+    }
+  });
+
+  test("round robin spreads concurrent new chats across accounts", async () => {
+    const now = Date.now();
+    for (const account of listAccounts()) {
+      updateAccount(account.id, { paused: 1 });
+    }
+    const pool = ["A", "B", "C"].map((label, index) => {
+      const account = createAccount({ name: `Round robin ${label}`, priority: index });
+      seedAccountCredentials(account.id, {
+        accessToken: `rr-${label}-access`,
+        refreshToken: `rr-${label}-refresh`,
+        expiresAt: now + 3_600_000,
+      });
+      return account;
+    });
+    patchSettings({ strategy: "round_robin" });
+    const { restore } = captureFetch(() => Response.json({ usage: { input_tokens: 1, output_tokens: 2 } }));
+
+    try {
+      const responses = await Promise.all(
+        [1, 2, 3, 4, 5, 6].map((n) =>
+          handleProxy(
+            new Request("http://cc-lb.test/v1/messages", {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-claude-code-session-id": `session-rr-${n}` },
+              body: JSON.stringify({ model: "claude-rr", messages: [] }),
+            }),
+            new URL("http://cc-lb.test/v1/messages"),
+          ),
+        ),
+      );
+      for (const response of responses) {
+        expect(response.status).toBe(200);
+        await response.text();
+      }
+      const counts = new Map<string, number>();
+      for (const n of [1, 2, 3, 4, 5, 6]) {
+        const accountId = getSticky(`sid:session-rr-${n}`)?.accountId ?? "none";
+        counts.set(accountId, (counts.get(accountId) ?? 0) + 1);
+      }
+      expect(Object.fromEntries(counts)).toEqual(Object.fromEntries(pool.map((account) => [account.id, 2])));
+    } finally {
+      patchSettings({ strategy: "priority" });
+      restore();
+    }
+  });
+
+  test("a streaming response counts as in flight until its body ends", async () => {
+    const now = Date.now();
+    for (const account of listAccounts()) {
+      updateAccount(account.id, { paused: 1 });
+    }
+    const account = createAccount({ name: "In-flight stream", priority: 0 });
+    seedAccountCredentials(account.id, {
+      accessToken: "in-flight-access",
+      refreshToken: "in-flight-refresh",
+      expiresAt: now + 3_600_000,
+    });
+    const upstream: { controller: ReadableStreamDefaultController<Uint8Array> | null } = { controller: null };
+    const { restore } = captureFetch(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              upstream.controller = controller;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+
+    try {
+      const response = await handleProxy(
+        new Request("http://cc-lb.test/v1/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-claude-code-session-id": "session-in-flight" },
+          body: JSON.stringify({ model: "claude-in-flight", messages: [], stream: true }),
+        }),
+        new URL("http://cc-lb.test/v1/messages"),
+      );
+      expect(response.status).toBe(200);
+      expect(accountLoads(Date.now()).get(account.id)?.inFlight).toBe(1);
+
+      const text = response.text();
+      const controller = upstream.controller;
+      if (!controller) throw new Error("upstream stream never started");
+      controller.enqueue(new TextEncoder().encode("event: message_stop\ndata: {}\n\n"));
+      controller.close();
+      expect(await text).toContain("message_stop");
+      expect(accountLoads(Date.now()).get(account.id)).toMatchObject({ inFlight: 0, activeSessions: 1 });
+    } finally {
+      restore();
+    }
+  });
+
+  test("weekly reset drain fills the soonest weekly reset first and spills past the soft target", async () => {
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    for (const account of listAccounts()) {
+      updateAccount(account.id, { paused: 1 });
+    }
+    const late = createAccount({ name: "Drain late reset", priority: 0 });
+    const soon = createAccount({ name: "Drain soon reset", priority: 1 });
+    for (const account of [late, soon]) {
+      seedAccountCredentials(account.id, {
+        accessToken: `${account.id}-access`,
+        refreshToken: `${account.id}-refresh`,
+        expiresAt: now + 3_600_000,
+      });
+    }
+    updateAccount(late.id, { rate_limit_7d_reset: now + 5 * day, rate_limit_7d_utilization: 0.1 });
+    // The probe snapshot alone is enough to know when the week resets.
+    updateAccount(soon.id, {
+      usage_windows: JSON.stringify([
+        { label: "Current week (all models)", kind: "week_all_models", model: null, usedPercent: 40, resetsRaw: null, resetsAtMs: now + day },
+      ]),
+      usage_checked_at: now,
+    });
+    patchSettings({ strategy: "weekly_reset_drain", drainSessionTarget: 2 });
+    const { restore } = captureFetch(() => Response.json({ usage: { input_tokens: 1, output_tokens: 2 } }));
+    const send = async (sessionId: string) => {
+      const response = await handleProxy(
+        new Request("http://cc-lb.test/v1/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-claude-code-session-id": sessionId },
+          body: JSON.stringify({ model: "claude-weekly-drain", messages: [] }),
+        }),
+        new URL("http://cc-lb.test/v1/messages"),
+      );
+      expect(response.status).toBe(200);
+      await response.text();
+      return getSticky(`sid:${sessionId}`)?.accountId;
+    };
+
+    try {
+      expect(await send("session-drain-1")).toBe(soon.id);
+      expect(await send("session-drain-2")).toBe(soon.id);
+      expect(await send("session-drain-3")).toBe(late.id);
+      expect(await send("session-drain-4")).toBe(late.id);
+      // Both at target: the soonest reset takes the next overflow chat.
+      expect(await send("session-drain-5")).toBe(soon.id);
+    } finally {
+      patchSettings({ strategy: "priority", drainSessionTarget: 4 });
       restore();
     }
   });

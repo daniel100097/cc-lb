@@ -11,6 +11,8 @@ export interface Settings {
   overloadRetryMax: number;
   /** Accounts at/above this % of the 5h session or weekly window get no new chats. */
   newSessionUsageCutoffPercent: number;
+  /** Soft active-chat target per account before `weekly_reset_drain` spills to the next account. */
+  drainSessionTarget: number;
   /** Remove forwarded-for/via/real-ip headers before sending upstream. */
   stripForwardedHeaders: boolean;
 }
@@ -24,6 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sessionDurationMs: 5 * 60 * 60 * 1000,
   overloadRetryMax: 2,
   newSessionUsageCutoffPercent: 95,
+  drainSessionTarget: 4,
   stripForwardedHeaders: false,
 };
 
@@ -53,6 +56,7 @@ export function getSettings(): Settings {
       stored.newSessionUsageCutoffPercent,
       DEFAULT_SETTINGS.newSessionUsageCutoffPercent,
     ),
+    drainSessionTarget: toStoredNumber(stored.drainSessionTarget, DEFAULT_SETTINGS.drainSessionTarget),
     stripForwardedHeaders:
       stored.stripForwardedHeaders === undefined
         ? DEFAULT_SETTINGS.stripForwardedHeaders
@@ -76,6 +80,9 @@ export function patchSettings(patch: Partial<Settings>): Settings {
   if (patch.overloadRetryMax !== undefined) upsertSetting("overloadRetryMax", String(patch.overloadRetryMax));
   if (patch.newSessionUsageCutoffPercent !== undefined) {
     upsertSetting("newSessionUsageCutoffPercent", String(patch.newSessionUsageCutoffPercent));
+  }
+  if (patch.drainSessionTarget !== undefined) {
+    upsertSetting("drainSessionTarget", String(patch.drainSessionTarget));
   }
   if (patch.stripForwardedHeaders !== undefined) {
     upsertSetting("stripForwardedHeaders", String(patch.stripForwardedHeaders));

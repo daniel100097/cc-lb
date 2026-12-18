@@ -37,13 +37,17 @@ export const settings = sqliteTable("settings", {
   value: text("value").notNull(),
 });
 
-export const stickySessions = sqliteTable("sticky_sessions", {
-  key: text("key").primaryKey(),
-  accountId: text("account_id").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-  status: text("status").notNull().default("active"),
-  clientDeviceId: text("client_device_id"),
-});
+export const stickySessions = sqliteTable(
+  "sticky_sessions",
+  {
+    key: text("key").primaryKey(),
+    accountId: text("account_id").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    status: text("status").notNull().default("active"),
+    clientDeviceId: text("client_device_id"),
+  },
+  (table) => [index("idx_sticky_sessions_updated_at").on(table.updatedAt)],
+);
 
 export const apiKeys = sqliteTable(
   "api_keys",

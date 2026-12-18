@@ -16,6 +16,10 @@ function state(id: string, patch: Partial<AccountState>): AccountState {
     sessionStart: null,
     lastUsed: null,
     consecutiveRateLimits: 0,
+    weeklyReset: null,
+    activeSessions: 0,
+    inFlight: 0,
+    lastAssigned: null,
     ...patch,
   };
 }
@@ -26,9 +30,75 @@ describe("balancer strategies", () => {
     expect(pick?.id).toBe("b");
   });
 
-  test("round robin uses least recently used", () => {
-    const pick = selectAccount("round_robin", [state("a", { lastUsed: 20 }), state("b", { lastUsed: 10 })], Date.now());
+  test("round robin places new chats on the account with the fewest active chats", () => {
+    // `a` was idle a moment longer but already carries three live chats.
+    const pick = selectAccount(
+      "round_robin",
+      [state("a", { lastUsed: 10, activeSessions: 3 }), state("b", { lastUsed: 20, activeSessions: 1 })],
+      Date.now(),
+    );
     expect(pick?.id).toBe("b");
+  });
+
+  test("round robin rotates through equally loaded accounts by last assignment", () => {
+    const pick = selectAccount(
+      "round_robin",
+      [
+        state("a", { activeSessions: 1, lastAssigned: 300 }),
+        state("b", { activeSessions: 1, lastAssigned: 100 }),
+        state("c", { activeSessions: 1, lastAssigned: 200 }),
+      ],
+      Date.now(),
+    );
+    expect(pick?.id).toBe("b");
+  });
+
+  test("round robin spreads a burst of new chats evenly", () => {
+    const pool = [state("a", {}), state("b", {}), state("c", {})];
+    const placed: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const pick = selectAccount("round_robin", pool, Date.now());
+      if (!pick) throw new Error("no pick");
+      placed.push(pick.id);
+      pick.activeSessions += 1;
+      pick.lastAssigned = i + 1;
+    }
+    expect(placed).toEqual(["a", "b", "c", "a", "b", "c"]);
+  });
+
+  test("weekly reset drain fills the soonest weekly reset up to the soft target", () => {
+    const pool = [
+      state("late", { weeklyReset: 3_000 }),
+      state("unknown", { weeklyReset: null }),
+      state("soon", { weeklyReset: 1_000 }),
+      state("mid", { weeklyReset: 2_000 }),
+    ];
+    const options = { drainSessionTarget: 2 };
+    const placed: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const pick = selectAccount("weekly_reset_drain", pool, Date.now(), options);
+      if (!pick) throw new Error("no pick");
+      placed.push(pick.id);
+      pick.activeSessions += 1;
+    }
+    expect(placed).toEqual([
+      "soon", "soon",
+      "mid", "mid",
+      "late", "late",
+      "unknown", "unknown",
+      // Everyone at target: least loaded wins, soonest reset breaks ties.
+      "soon", "mid",
+    ]);
+  });
+
+  test("weekly reset drain returns to the soonest reset once it frees up", () => {
+    const pick = selectAccount(
+      "weekly_reset_drain",
+      [state("soon", { weeklyReset: 1_000, activeSessions: 1 }), state("late", { weeklyReset: 2_000, activeSessions: 0 })],
+      Date.now(),
+      { drainSessionTarget: 2 },
+    );
+    expect(pick?.id).toBe("soon");
   });
 
   test("noisy round robin completes a two-request pair before moving on", () => {
@@ -133,6 +203,7 @@ describe("balancer strategies", () => {
   test("strategy guard recognizes configured names", () => {
     expect(isStrategyName("priority")).toBe(true);
     expect(isStrategyName("noisy_round_robin")).toBe(true);
+    expect(isStrategyName("weekly_reset_drain")).toBe(true);
     expect(isStrategyName("bad")).toBe(false);
   });
 });

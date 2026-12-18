@@ -64,6 +64,7 @@ const strategySchema = z.enum([
   "least_used",
   "weighted_random",
   "session_reset_drain",
+  "weekly_reset_drain",
 ]);
 
 const settingsPatchSchema = z
@@ -76,6 +77,7 @@ const settingsPatchSchema = z
     sessionDurationMs: z.number().int().min(60_000).max(24 * 60 * 60 * 1000).optional(),
     overloadRetryMax: z.number().int().min(0).max(10).optional(),
     newSessionUsageCutoffPercent: z.number().int().min(1).max(100).optional(),
+    drainSessionTarget: z.number().int().min(1).max(100).optional(),
     stripForwardedHeaders: z.boolean().optional(),
   })
   .strict();

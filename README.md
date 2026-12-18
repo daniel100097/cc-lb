@@ -23,7 +23,12 @@ store.
 - Permanent per-chat account binding across errors, rate limits, restarts, and
   idle periods.
 - Routing strategies: `priority`, `round_robin`, `noisy_round_robin`,
-  `least_used`, `weighted_random`, and `session_reset_drain`.
+  `least_used`, `weighted_random`, `session_reset_drain`, and
+  `weekly_reset_drain`. Strategies place new chats only; existing chats stay
+  on their account. `round_robin` balances on live chats per account (active
+  within 5 minutes or streaming). `weekly_reset_drain` fills the account whose
+  weekly limit resets soonest up to a soft active-chat target, then spills to
+  the next-soonest reset.
 - Optional proxy API-key enforcement with account scoping and a per-key model
   blocklist.
 - Dashboard password for the SPA, tRPC API, and account terminals.

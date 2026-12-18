@@ -92,7 +92,8 @@ type NumberSettingsKey =
   | "rateLimitBackoffMaxMs"
   | "sessionDurationMs"
   | "overloadRetryMax"
-  | "newSessionUsageCutoffPercent";
+  | "newSessionUsageCutoffPercent"
+  | "drainSessionTarget";
 
 type DashboardTimeframe = "1d" | "7d" | "30d";
 type AccountViewMode = "cards" | "list";
@@ -185,6 +186,7 @@ const strategyNameSet = new Set<string>([
   "least_used",
   "weighted_random",
   "session_reset_drain",
+  "weekly_reset_drain",
 ]);
 
 const navItems = [
@@ -2507,6 +2509,12 @@ function SettingsForm({
         value={form.newSessionUsageCutoffPercent}
         onChange={(value) => updateNumber("newSessionUsageCutoffPercent", value)}
         helper="% used of the 5h or weekly window — accounts at or above receive no new chats"
+      />
+      <SettingNumber
+        label="Weekly-drain soft target"
+        value={form.drainSessionTarget}
+        onChange={(value) => updateNumber("drainSessionTarget", value)}
+        helper="Active chats per account before weekly_reset_drain spills new chats to the next-soonest reset. Soft: never refuses a chat."
       />
       <label className="flex items-center justify-between rounded-lg border p-3 lg:col-span-2">
         <span>

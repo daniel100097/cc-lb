@@ -165,6 +165,15 @@ export function touchSticky(key: string, now: number): void {
   ).run(now, key);
 }
 
+/** Chats touched since `since`, for live per-account load. */
+export function listRecentStickySessions(since: number): { key: string; accountId: string }[] {
+  return db
+    .query<{ key: string; accountId: string }, [number]>(
+      "SELECT key, account_id AS accountId FROM sticky_sessions WHERE updated_at >= ? AND status <> 'blocked'",
+    )
+    .all(since);
+}
+
 export function listStickySessions(filter: StickySessionFilter): StickySessionPage {
   const where = buildStickyWhere(filter);
   const total = countStickyWhere(where);

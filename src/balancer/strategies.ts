@@ -1,4 +1,10 @@
-import type { AccountState, Strategy, StrategyName } from "./types";
+import {
+  DEFAULT_STRATEGY_OPTIONS,
+  type AccountState,
+  type Strategy,
+  type StrategyName,
+  type StrategyOptions,
+} from "./types";
 
 // Pure selection functions. Input is the already-filtered available pool.
 // Never mutate inputs.
@@ -73,10 +79,21 @@ export const STRATEGIES: Record<StrategyName, Strategy> = {
       ),
   },
 
+  // Chats are pinned for life, so "last request time" says nothing about how
+  // many chats an account already carries. Rotate on live chat count instead,
+  // then on when the account last received a new chat.
   round_robin: {
     name: "round_robin",
-    description: "Least-recently-used account. Spreads load evenly over time.",
-    pick: (a) => minBy(a, (x, y) => compareNumber(x.lastUsed ?? 0, y.lastUsed ?? 0) || compareId(x, y)),
+    description:
+      "Rotates new chats evenly: the account with the fewest active chats wins, ties go to the one that received a new chat longest ago.",
+    pick: (a) =>
+      minBy(a, (x, y) =>
+        compareNumber(x.activeSessions, y.activeSessions) ||
+        compareNumber(x.inFlight, y.inFlight) ||
+        compareNumber(x.lastAssigned ?? 0, y.lastAssigned ?? 0) ||
+        compareNumber(x.lastUsed ?? 0, y.lastUsed ?? 0) ||
+        compareId(x, y),
+      ),
   },
 
   noisy_round_robin: {
@@ -130,15 +147,37 @@ export const STRATEGIES: Record<StrategyName, Strategy> = {
         compareId(x, y),
       ),
   },
+
+  // Use-it-or-lose-it: weekly quota left on an account expires at its reset,
+  // so the account resetting soonest should do the most work. It is filled up
+  // to the soft target of active chats, then the next-soonest takes overflow.
+  // Once every account is at its target, the least-loaded one wins, so the
+  // target shapes the distribution but never refuses a chat.
+  weekly_reset_drain: {
+    name: "weekly_reset_drain",
+    description:
+      "Fills the account whose weekly limit resets soonest first, up to the soft active-chat target, then spills to the next-soonest reset. When all are at target, the least-loaded account wins.",
+    pick: (a, _now, options) => {
+      const target = Math.max(1, options.drainSessionTarget);
+      const byReset = (x: AccountState, y: AccountState) =>
+        compareNumber(x.weeklyReset ?? Number.MAX_SAFE_INTEGER, y.weeklyReset ?? Number.MAX_SAFE_INTEGER) ||
+        compareNumber(x.priority, y.priority) ||
+        compareId(x, y);
+      const open = a.filter((x) => x.activeSessions < target);
+      if (open.length > 0) return minBy(open, byReset);
+      return minBy(a, (x, y) => compareNumber(x.activeSessions, y.activeSessions) || byReset(x, y));
+    },
+  },
 };
 
 export function selectAccount(
   strategy: StrategyName,
   available: AccountState[],
   now: number,
+  options: StrategyOptions = DEFAULT_STRATEGY_OPTIONS,
 ): AccountState | null {
   const s = STRATEGIES[strategy] ?? STRATEGIES.priority;
-  return s.pick(available, now);
+  return s.pick(available, now, options);
 }
 
 export function isStrategyName(value: string): value is StrategyName {
