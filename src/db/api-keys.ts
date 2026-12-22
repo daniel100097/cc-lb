@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
+import { isReasoningLevel, type ReasoningLevel } from "../anthropic/reasoning";
 import { orm } from "./client";
 import { apiKeys as apiKeysTable } from "./schema";
 
@@ -15,6 +16,8 @@ export interface ApiKey {
   expires_at: number | null;
   allowed_models: string[] | null;
   blocked_models: string[];
+  blocked_reasoning_levels: ReasoningLevel[];
+  block_ultracode: boolean;
   traffic_class: string;
   account_scope_enabled: number;
   assigned_account_ids: string[];
@@ -29,6 +32,8 @@ export interface NewApiKey {
   expires_at?: number | null;
   allowed_models?: string[] | null;
   blocked_models?: string[];
+  blocked_reasoning_levels?: ReasoningLevel[];
+  block_ultracode?: boolean;
   traffic_class?: string;
   account_scope_enabled?: number;
   assigned_account_ids?: string[];
@@ -40,6 +45,8 @@ export interface ApiKeyPatch {
   expires_at?: number | null;
   allowed_models?: string[] | null;
   blocked_models?: string[];
+  blocked_reasoning_levels?: ReasoningLevel[];
+  block_ultracode?: boolean;
   traffic_class?: string;
   account_scope_enabled?: number;
   assigned_account_ids?: string[];
@@ -85,6 +92,8 @@ export function createApiKey(input: NewApiKey, now = Date.now()): ApiKeyWithPlai
       expiresAt: input.expires_at ?? null,
       allowedModels: encodeNullableStringArray(input.allowed_models ?? null),
       blockedModels: encodeStringArray(input.blocked_models ?? []),
+      blockedReasoningLevels: encodeStringArray(input.blocked_reasoning_levels ?? []),
+      blockUltracode: input.block_ultracode ?? false,
       trafficClass: normalizeTrafficClass(input.traffic_class),
       accountScopeEnabled: input.account_scope_enabled ?? 0,
       assignedAccountIds: encodeStringArray(input.assigned_account_ids ?? []),
@@ -106,6 +115,10 @@ export function updateApiKey(id: string, patch: ApiKeyPatch, now = Date.now()): 
   if (patch.expires_at !== undefined) values.expiresAt = patch.expires_at;
   if (patch.allowed_models !== undefined) values.allowedModels = encodeNullableStringArray(patch.allowed_models);
   if (patch.blocked_models !== undefined) values.blockedModels = encodeStringArray(patch.blocked_models);
+  if (patch.blocked_reasoning_levels !== undefined) {
+    values.blockedReasoningLevels = encodeStringArray(patch.blocked_reasoning_levels);
+  }
+  if (patch.block_ultracode !== undefined) values.blockUltracode = patch.block_ultracode;
   if (patch.traffic_class !== undefined) values.trafficClass = normalizeTrafficClass(patch.traffic_class);
   if (patch.account_scope_enabled !== undefined) values.accountScopeEnabled = patch.account_scope_enabled;
   if (patch.assigned_account_ids !== undefined) {
@@ -197,6 +210,8 @@ function toApiKey(row: ApiKeyRow, now: number): ApiKey {
     expires_at: row.expiresAt,
     allowed_models: decodeNullableStringArray(row.allowedModels),
     blocked_models: decodeStringArray(row.blockedModels),
+    blocked_reasoning_levels: decodeStringArray(row.blockedReasoningLevels).filter(isReasoningLevel),
+    block_ultracode: row.blockUltracode,
     traffic_class: row.trafficClass,
     account_scope_enabled: row.accountScopeEnabled,
     assigned_account_ids: decodeStringArray(row.assignedAccountIds),
@@ -252,6 +267,8 @@ interface ApiKeyUpdateValues {
   expiresAt?: number | null;
   allowedModels?: string | null;
   blockedModels?: string;
+  blockedReasoningLevels?: string;
+  blockUltracode?: boolean;
   trafficClass?: string;
   accountScopeEnabled?: number;
   assignedAccountIds?: string;

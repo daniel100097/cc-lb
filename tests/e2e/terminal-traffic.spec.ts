@@ -18,7 +18,7 @@ test("records terminal traffic only after opting in, and downloads a replayable 
     id: "request-1", timestamp: "2026-10-10T12:00:00.000Z", method: "POST",
     url: "https://api.anthropic.com/v1/messages",
     requestHeaders: { authorization: "[redacted]", "content-type": "application/json" },
-    requestBody: JSON.stringify({ messages: [{ role: "user", content: "Capture this prompt." }] }),
+    requestBody: JSON.stringify({ output_config: { effort: "medium" }, messages: [{ role: "user", content: "Capture this prompt." }] }),
     responseStatus: 200, responseHeaders: { "content-type": "application/json" },
     responseBody, complete: true, truncated: false,
   };
@@ -74,6 +74,7 @@ test("records terminal traffic only after opting in, and downloads a replayable 
   await recordSwitch.click();
   await expect(recordSwitch).toBeChecked();
   await expect(request).toContainText("Pending POST https://api.anthropic.com/v1/messages");
+  await expect(request).toContainText("medium effort");
   await request.click();
   await expect(panel).toContainText("Capture this prompt.");
   await expect(panel).toContainText('"authorization": "[redacted]"');

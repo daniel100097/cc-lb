@@ -85,6 +85,9 @@ test.describe("cc-lb dashboard with seeded data", () => {
     await expect(page.getByText("Rate limited", { exact: true }).first()).toBeVisible();
     await expect(page.getByText("Needs reauth", { exact: true }).first()).toBeVisible();
     await expect(page.getByText("Requests (7d)", { exact: true })).toBeVisible();
+    const recent = page.getByRole("row").filter({ hasText: "claude-sonnet-e2e" });
+    await expect(recent.getByText("xhigh", { exact: true })).toBeVisible();
+    await expect(recent.getByText("Ultracode", { exact: true })).toBeVisible();
     await expect(page.getByText("1 / 3", { exact: true })).toBeVisible();
     await expect(page.locator("pre").filter({ hasText: "ANTHROPIC_BASE_URL" })).toContainText(
       `export ANTHROPIC_BASE_URL=${proxyBaseUrl()}`,
@@ -118,8 +121,15 @@ test.describe("cc-lb dashboard with seeded data", () => {
     await page.goto("/requests");
 
     await expect(page.getByRole("heading", { name: "Requests" })).toBeVisible();
-    await expect(page.getByRole("row").filter({ hasText: "claude-sonnet-e2e" })).toBeVisible();
+    await expect(page.getByRole("columnheader", { name: "Reasoning" })).toBeVisible();
+    const sonnet = page.getByRole("row").filter({ hasText: "claude-sonnet-e2e" });
+    await expect(sonnet).toContainText("xhigh");
+    await expect(sonnet).toContainText("Ultracode");
     await expect(page.getByRole("row").filter({ hasText: "claude-haiku-e2e" })).toBeVisible();
+
+    await page.getByLabel("Search").fill("xhigh");
+    await expect(sonnet).toBeVisible();
+    await expect(page.getByRole("row").filter({ hasText: "claude-haiku-e2e" })).toBeHidden();
 
     await page.getByLabel("Search").fill("count_tokens");
     await expect(page.getByRole("row").filter({ hasText: "claude-haiku-e2e" })).toBeVisible();
@@ -165,21 +175,27 @@ test.describe("cc-lb dashboard with seeded data", () => {
     await expect(row.getByText("Blocked", { exact: true }).first()).toBeVisible();
   });
 
-  test("disables models for an API key and refuses them at the proxy", async ({ page }) => {
+  test("blocks models, reasoning levels and Ultracode for an API key", async ({ page }) => {
     await page.goto("/apis");
 
     await page.getByRole("button", { name: "Create Key" }).click();
     const createDialog = page.getByRole("dialog", { name: "Create API key" });
     await createDialog.getByLabel("Name").fill("Blocklist E2E");
+    await createDialog.getByRole("checkbox", { name: "max", exact: true }).check();
     await createDialog.getByRole("button", { name: "Create", exact: true }).click();
     const createdDialog = page.getByRole("dialog", { name: "API key created" });
     const secret = (await createdDialog.getByText(/^sk-cclb_/).innerText()).trim();
     await page.keyboard.press("Escape");
     await expect(page.getByText("Disabled models", { exact: true })).toBeVisible();
     await expect(page.getByText("None", { exact: true })).toBeVisible();
+    await expect(page.getByText("max", { exact: true })).toBeVisible();
 
     await page.getByRole("button", { name: "Manage" }).click();
     const editDialog = page.getByRole("dialog", { name: "Edit API key" });
+    await expect(editDialog.getByRole("checkbox", { name: "max", exact: true })).toBeChecked();
+    await editDialog.getByRole("checkbox", { name: "high", exact: true }).check();
+    await expect(editDialog.getByRole("checkbox", { name: "xhigh", exact: true })).not.toBeChecked();
+    await editDialog.getByRole("checkbox", { name: "Block Ultracode" }).check();
     // Models already seen in the request log are offered as checkboxes.
     await editDialog.getByRole("checkbox", { name: "claude-sonnet-e2e" }).click();
     await editDialog.getByLabel("Disabled models").fill("claude-fable-*");
@@ -192,11 +208,13 @@ test.describe("cc-lb dashboard with seeded data", () => {
     await expect(editDialog).toBeHidden();
     await expect(page.getByText("claude-sonnet-e2e", { exact: true })).toBeVisible();
     await expect(page.getByText("claude-fable-*", { exact: true })).toBeVisible();
+    await expect(page.getByText("high", { exact: true })).toBeVisible();
+    await expect(page.getByText("Ultracode blocked")).toBeVisible();
 
     const claudeVersion: unknown = JSON.parse(
       readFileSync("node_modules/@anthropic-ai/claude-code/package.json", "utf8"),
     ).version;
-    const send = (model: string) =>
+    const send = (model: string, effort?: string, ultracode = false) =>
       fetch(`${proxyBaseUrl()}/v1/messages`, {
         method: "POST",
         headers: {
@@ -205,7 +223,14 @@ test.describe("cc-lb dashboard with seeded data", () => {
           "user-agent": `claude-cli/${String(claudeVersion)} (external, cli)`,
           "x-claude-code-session-id": "e2e-blocklist",
         },
-        body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
+        body: JSON.stringify({
+          model,
+          output_config: effort ? { effort } : undefined,
+          messages: [
+            { role: "user", content: "hi" },
+            ...(ultracode ? [{ role: "system", content: "Ultracode is on: optimize for the most exhaustive, correct answer" }] : []),
+          ],
+        }),
       });
     for (const model of ["claude-sonnet-e2e", "claude-fable-5-2"]) {
       const blocked = await send(model);
@@ -215,15 +240,26 @@ test.describe("cc-lb dashboard with seeded data", () => {
         message: `Model ${model} is disabled for this API key.`,
       });
     }
+    for (const effort of ["high", "max"]) {
+      const blocked = await send("claude-opus-5-5", effort);
+      expect(blocked.status).toBe(403);
+      expect((await blocked.json()).error).toBe("reasoning_level_blocked");
+    }
+    const ultracode = await send("claude-opus-5-5", "medium", true);
+    expect(ultracode.status).toBe(403);
+    expect((await ultracode.json()).error).toBe("ultracode_blocked");
 
-    // Unchecking a model in the dialog lifts the block again.
+    // Unchecking restrictions lifts the blocks again.
     await page.getByRole("button", { name: "Manage" }).click();
     await editDialog.getByRole("checkbox", { name: "claude-sonnet-e2e" }).click();
+    await editDialog.getByRole("checkbox", { name: "high", exact: true }).uncheck();
+    await editDialog.getByRole("checkbox", { name: "Block Ultracode" }).uncheck();
     await editDialog.getByRole("button", { name: "Save" }).click();
     await expect(editDialog).toBeHidden();
     await expect(page.getByText("claude-sonnet-e2e", { exact: true })).toBeHidden();
-    const unblocked = await send("claude-sonnet-e2e");
-    expect((await unblocked.json()).error).not.toBe("model_blocked");
+    await expect(page.getByText("Ultracode blocked")).toBeHidden();
+    const unblocked = await send("claude-sonnet-e2e", "high", true);
+    expect(["model_blocked", "reasoning_level_blocked", "ultracode_blocked"]).not.toContain((await unblocked.json()).error);
   });
 
   test("saves routing settings", async ({ page }) => {

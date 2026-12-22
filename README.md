@@ -29,8 +29,8 @@ store.
   within 5 minutes or streaming). `weekly_reset_drain` fills the account whose
   weekly limit resets soonest up to a soft active-chat target, then spills to
   the next-soonest reset.
-- Optional proxy API-key enforcement with account scoping and a per-key model
-  blocklist.
+- Optional proxy API-key enforcement with account scoping and per-key controls
+  for models, reasoning levels, and Ultracode.
 - Dashboard password for the SPA, tRPC API, and account terminals.
 - SQLite persistence with Bun, React, Tailwind, and Docker support.
 
@@ -64,11 +64,27 @@ listens separately on port `8485`.
 When API-key auth is enabled in Settings, use a dashboard-generated key as
 `ANTHROPIC_AUTH_TOKEN` instead.
 
-Each key can disable models: on the APIs page, open **Manage** and check the
-models to refuse, or add an entry ending in `*` to match a prefix such as
-`claude-fable-*`. A request for a disabled model gets `403 model_blocked`
-before any account is selected. The blocklist binds only requests that present
-that key, so enable API-key auth to keep clients from omitting it.
+On the **APIs** page, set restrictions when creating a key or choose **Manage**
+on an existing key. Enable API-key auth to prevent clients from omitting the
+key. New restrictions are off by default.
+
+| Control | What it blocks | HTTP 403 error |
+| --- | --- | --- |
+| Disabled models | Selected model IDs or a prefix ending in `*`, such as `claude-fable-*` | `model_blocked` |
+| Disabled reasoning levels | Selected values of `output_config.effort` (`low`, `medium`, `high`, `xhigh`, `max`) | `reasoning_level_blocked` |
+| Block Ultracode | Claude Code's session or single-turn Ultracode activation at any effort level | `ultracode_blocked` |
+
+The proxy checks these settings before selecting an account or claiming a
+session. [Ultracode](https://code.claude.com/docs/en/workflows#let-claude-decide-with-ultracode)
+can run at several effort levels. The proxy uses Claude Code's system notices
+to detect it. Ordinary `xhigh` requests remain allowed when only Ultracode is
+blocked.
+
+The **Reasoning** column on **Dashboard** and **Requests** shows the requested
+effort and an Ultracode badge when detected, even with raw HTTP logging off.
+A dash means no level was recorded. Older entries and requests without an
+explicit level have no recorded effort. A level block only applies when the
+request specifies that level.
 
 ## Docker Compose Example
 

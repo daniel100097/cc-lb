@@ -1,7 +1,7 @@
 import type { FormEvent, ReactNode } from "react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
-import type { inferRouterOutputs } from "@trpc/server";
+import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import {
   Activity,
   ArrowUpDown,
@@ -78,6 +78,7 @@ import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { useThemeStore } from "@/hooks/use-theme";
+import { REASONING_LEVELS } from "../../src/anthropic/reasoning";
 import type { StrategyName } from "../../src/balancer/types";
 import type { AppRouter } from "../../src/api/router";
 
@@ -111,7 +112,11 @@ type ApiKeyUsageSummary = {
   costUsd?: number;
 };
 
-type ApiKey = {
+type ApiKeyRestrictions = Pick<
+  RouterOutput["apiKeys"]["list"][number],
+  "blockedModels" | "blockedReasoningLevels" | "blockUltracode"
+>;
+type ApiKey = Partial<ApiKeyRestrictions> & {
   id: string;
   name: string;
   keyPrefix?: string;
@@ -119,7 +124,6 @@ type ApiKey = {
   status?: string;
   computedStatus?: string;
   allowedModels?: string[] | null;
-  blockedModels?: string[];
   accountScopeEnabled?: boolean;
   assignedAccountIds?: string[];
   expiresAt?: string | number | null;
@@ -131,20 +135,8 @@ type ApiKey = {
   usageSummary?: ApiKeyUsageSummary | null;
 };
 
-type ApiKeyCreateInput = {
-  name: string;
-  allowedModels?: string[];
-  expiresAt?: number | null;
-};
-
-type ApiKeyUpdateInput = {
-  id: string;
-  name?: string;
-  allowedModels?: string[] | null;
-  blockedModels?: string[];
-  expiresAt?: number | null;
-  isActive?: boolean;
-};
+type ApiKeyCreateInput = inferRouterInputs<AppRouter>["apiKeys"]["create"];
+type ApiKeyUpdateInput = inferRouterInputs<AppRouter>["apiKeys"]["update"];
 
 type ApiKeySecretOutput = { apiKey?: ApiKey; plaintextKey?: string; key?: string; token?: string };
 type ApiKeyTrendPoint = { t?: string | number; v?: number; value?: number; cost?: number; tokens?: number };
@@ -1018,7 +1010,7 @@ function RequestsPage() {
                   resetPaging();
                 }}
                 className="pl-9"
-                placeholder="Path, model, or error"
+                placeholder="Path, model, reasoning, or error"
               />
             </div>
           </div>
@@ -1371,7 +1363,7 @@ function ApiKeyDetail({
     );
   }
   const accountCosts = usage7d.accountCosts ?? [];
-  const blockedModels = apiKey.blockedModels ?? [];
+  const { blockedModels, blockedReasoningLevels, blockUltracode } = apiKeyRestrictions(apiKey);
   return (
     <section className="space-y-4 rounded-xl border bg-card p-5">
       <div className="flex items-start justify-between gap-3">
@@ -1397,12 +1389,22 @@ function ApiKeyDetail({
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-muted-foreground text-xs">Disabled models</span>
-        {blockedModels.length === 0 ? <span className="text-xs">None</span> : null}
-        {blockedModels.map((model) => (
-          <Badge key={model} variant="secondary" className="font-mono">{model}</Badge>
-        ))}
+      <div className="flex items-start justify-between gap-3">
+        <div className="grid gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted-foreground">Disabled models</span>
+            {blockedModels.length === 0 ? <span>None</span> : null}
+            {blockedModels.map((model) => (
+              <Badge key={model} variant="secondary" className="font-mono">{model}</Badge>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted-foreground">Disabled reasoning levels</span>
+            {blockedReasoningLevels.length === 0 ? <span>None</span> : null}
+            {blockedReasoningLevels.map((level) => <Badge key={level} variant="secondary">{level}</Badge>)}
+            {blockUltracode ? <Badge variant="outline">Ultracode blocked</Badge> : null}
+          </div>
+        </div>
         <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => onEdit(apiKey)}>Manage</Button>
       </div>
       <div className="grid gap-4 xl:grid-cols-[18rem_minmax(0,1fr)]">
@@ -1433,6 +1435,14 @@ function ApiKeyDetail({
   );
 }
 
+function apiKeyRestrictions(key?: ApiKey | null): ApiKeyRestrictions {
+  return {
+    blockedModels: key?.blockedModels ?? [],
+    blockedReasoningLevels: key?.blockedReasoningLevels ?? [],
+    blockUltracode: key?.blockUltracode ?? false,
+  };
+}
+
 function ApiKeyCreateDialog({
   open,
   busy,
@@ -1446,11 +1456,13 @@ function ApiKeyCreateDialog({
 }) {
   const [name, setName] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
+  const [restrictions, setRestrictions] = useState(() => apiKeyRestrictions());
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    await onSubmit({ name, expiresAt: dateInputToMs(expiresAt) });
+    await onSubmit({ name, expiresAt: dateInputToMs(expiresAt), ...restrictions });
     setName("");
     setExpiresAt("");
+    setRestrictions(apiKeyRestrictions());
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1468,6 +1480,7 @@ function ApiKeyCreateDialog({
             <Label htmlFor="api-key-expiry">Expiry</Label>
             <Input id="api-key-expiry" type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} />
           </div>
+          <ApiKeyRestrictionFields value={restrictions} onChange={setRestrictions} />
           <DialogFooter>
             <Button type="submit" disabled={busy || name.trim().length === 0}>{busy ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}Create</Button>
           </DialogFooter>
@@ -1489,29 +1502,29 @@ function ApiKeyEditDialog({
   onSubmit: (input: ApiKeyUpdateInput) => Promise<unknown>;
 }) {
   const [name, setName] = useState("");
-  const [blockedModels, setBlockedModels] = useState<string[]>([]);
+  const [restrictions, setRestrictions] = useState(() => apiKeyRestrictions(apiKey));
   useEffect(() => {
     setName(apiKey?.name ?? "");
-    setBlockedModels(apiKey?.blockedModels ?? []);
+    setRestrictions(apiKeyRestrictions(apiKey));
   }, [apiKey]);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!apiKey) return;
-    await onSubmit({ id: apiKey.id, name, blockedModels });
+    await onSubmit({ id: apiKey.id, name, ...restrictions });
   }
   return (
     <Dialog open={Boolean(apiKey)} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Edit API key</DialogTitle>
-          <DialogDescription>Rename the key or disable models for it.</DialogDescription>
+          <DialogDescription>Rename the key or restrict which requests it can make.</DialogDescription>
         </DialogHeader>
         <form className="grid gap-4" onSubmit={submit}>
           <div className="grid gap-2">
             <Label htmlFor="api-key-edit-name">Name</Label>
             <Input id="api-key-edit-name" value={name} onChange={(event) => setName(event.target.value)} required />
           </div>
-          <BlockedModelsField value={blockedModels} onChange={setBlockedModels} />
+          <ApiKeyRestrictionFields value={restrictions} onChange={setRestrictions} />
           <DialogFooter>
             <Button type="submit" disabled={busy || !apiKey}>{busy ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}Save</Button>
           </DialogFooter>
@@ -1521,11 +1534,52 @@ function ApiKeyEditDialog({
   );
 }
 
+function ApiKeyRestrictionFields({ value, onChange }: { value: ApiKeyRestrictions; onChange: (value: ApiKeyRestrictions) => void }) {
+  const settings = trpc.settings.get.useQuery();
+  const levels = value.blockedReasoningLevels;
+  return (
+    <>
+      <BlockedModelsField value={value.blockedModels} onChange={(blockedModels) => onChange({ ...value, blockedModels })} />
+      <fieldset className="grid gap-2">
+        <legend className="mb-2 text-sm font-medium">Disabled reasoning levels</legend>
+        <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-md border p-3">
+          {REASONING_LEVELS.map((level) => (
+            <label key={level} className="flex items-center gap-2 font-mono text-xs">
+              <Checkbox
+                checked={levels.includes(level)}
+                onCheckedChange={(checked) => onChange({
+                  ...value,
+                  blockedReasoningLevels: checked === true ? [...levels, level] : levels.filter((item) => item !== level),
+                })}
+              />
+              {level}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <div className="grid gap-1">
+        <label className="flex items-center gap-2 text-sm font-medium">
+          <Checkbox
+            checked={value.blockUltracode}
+            onCheckedChange={(checked) => onChange({ ...value, blockUltracode: checked === true })}
+          />
+          Block Ultracode
+        </label>
+        <p className="text-muted-foreground pl-6 text-xs">Block session and single-turn Ultracode requests at any reasoning level.</p>
+      </div>
+      {settings.data && !settings.data.apiKeyAuthEnabled ? (
+        <p className="text-xs text-amber-700 dark:text-amber-300">
+          API Key Auth is off, so clients that send no key are not restricted.
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 /** Per-key model blocklist: models seen in the request log as checkboxes, plus free-form entries. */
 function BlockedModelsField({ value, onChange }: { value: string[]; onChange: (value: string[]) => void }) {
   const [custom, setCustom] = useState("");
   const options = trpc.requests.options.useQuery();
-  const settings = trpc.settings.get.useQuery();
   const models = useMemo(
     () => Array.from(new Set([...(options.data?.models ?? []), ...value])).sort(),
     [options.data, value],
@@ -1541,11 +1595,6 @@ function BlockedModelsField({ value, onChange }: { value: string[]; onChange: (v
       <p className="text-muted-foreground text-xs">
         Requests for a checked model are rejected for this key. End an entry with * to match a prefix, e.g. claude-fable-*.
       </p>
-      {settings.data && !settings.data.apiKeyAuthEnabled ? (
-        <p className="text-xs text-amber-700 dark:text-amber-300">
-          API Key Auth is off, so clients that send no key are not restricted.
-        </p>
-      ) : null}
       {models.length > 0 ? (
         <div className="grid max-h-48 gap-2 overflow-y-auto rounded-md border p-3">
           {models.map((model) => (
@@ -1756,6 +1805,7 @@ function RequestsTable({
             <th className="px-2 py-3 font-medium">Time</th>
             <th className="px-2 py-3 font-medium">Account</th>
             <th className="px-2 py-3 font-medium">Model</th>
+            <th className="px-2 py-3 font-medium">Reasoning</th>
             <th className="px-2 py-3 font-medium">Outcome</th>
             <th className="px-2 py-3 font-medium">HTTP</th>
             <th className="px-2 py-3 font-medium">Tokens</th>
@@ -1772,6 +1822,12 @@ function RequestsTable({
                   <span className={cn(blurNames && "privacy-blur")}>{entry.accountName ?? entry.accountId ?? "Local"}</span>
                 </td>
                 <td className="max-w-[260px] truncate px-2 py-3 text-xs">{entry.model ?? "-"}</td>
+                <td className="px-2 py-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span>{entry.reasoningLevel ?? "-"}</span>
+                    {entry.ultracode ? <Badge variant="secondary">Ultracode</Badge> : null}
+                  </div>
+                </td>
                 <td className="px-2 py-3">
                   <StatusBadge status={entry.outcome} />
                 </td>
@@ -1782,7 +1838,7 @@ function RequestsTable({
               </tr>
               {expandedId === entry.id ? (
                 <tr>
-                  <td className="bg-muted/30 px-2 py-3 text-xs" colSpan={8}>
+                  <td className="bg-muted/30 px-2 py-3 text-xs" colSpan={9}>
                     <RequestDetails entry={entry} />
                   </td>
                 </tr>

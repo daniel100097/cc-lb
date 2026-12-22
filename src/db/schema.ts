@@ -61,6 +61,8 @@ export const apiKeys = sqliteTable(
     allowedModels: text("allowed_models"),
     /** Models this key may not request; a trailing `*` matches a prefix. */
     blockedModels: text("blocked_models"),
+    blockedReasoningLevels: text("blocked_reasoning_levels"),
+    blockUltracode: integer("block_ultracode", { mode: "boolean" }).notNull().default(false),
     trafficClass: text("traffic_class").notNull().default("default"),
     accountScopeEnabled: integer("account_scope_enabled").notNull().default(0),
     assignedAccountIds: text("assigned_account_ids"),
@@ -84,6 +86,8 @@ export const requestLog = sqliteTable(
     ts: integer("ts").notNull(),
     status: integer("status"),
     model: text("model"),
+    reasoningLevel: text("reasoning_level"),
+    ultracode: integer("ultracode", { mode: "boolean" }).notNull().default(false),
     outcome: text("outcome"),
     method: text("method"),
     path: text("path"),

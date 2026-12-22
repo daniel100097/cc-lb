@@ -1403,6 +1403,75 @@ describe("handleProxy", () => {
     }
   });
 
+  test("checks effort and Ultracode per key before placement and records both on forwarded attempts", async () => {
+    for (const account of listAccounts()) updateAccount(account.id, { paused: 1 });
+    const home = createAccount({ name: "Reasoning home" });
+    seedAccountCredentials(home.id);
+    const restricted = createApiKey({
+      name: "Restricted reasoning",
+      blocked_reasoning_levels: ["high", "max"],
+      block_ultracode: true,
+    });
+    const open = createApiKey({ name: "Any effort" });
+    const model = "claude-reasoning-test";
+    const prompt = { role: "user", content: "What is ultracode?" };
+    const notice = { role: "system", content: "Ultracode is on: optimize for the most exhaustive, correct answer" };
+    const send = (secret: string, effort: string | null, ultracode: boolean, path = "/v1/messages") => {
+      const url = new URL(path, "http://cc-lb.test");
+      return handleProxy(new Request(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secret}`,
+          "x-claude-code-session-id": "reasoning-test",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          output_config: effort ? { effort } : undefined,
+          messages: ultracode ? [prompt, notice] : [prompt],
+        }),
+      }), url);
+    };
+    let status = 200;
+    const { bodies, restore } = captureFetch(() => Response.json({}, { status }));
+    try {
+      for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+        const blocked = await send(restricted.plaintextKey, " HIGH ", false, path);
+        expect(blocked.status).toBe(403);
+        expect((await blocked.json()).error).toBe("reasoning_level_blocked");
+        const ultra = await send(restricted.plaintextKey, null, true, path);
+        expect(ultra.status).toBe(403);
+        expect((await ultra.json()).error).toBe("ultracode_blocked");
+      }
+      expect(bodies).toHaveLength(0);
+      expect(getSticky("sid:reasoning-test")).toBeNull();
+      expect(listRequests({ limit: 10, offset: 0, model }).total).toBe(0);
+
+      const allowed = await send(restricted.plaintextKey, "xhigh", false);
+      expect(allowed.status).toBe(200);
+      await allowed.text();
+      expect(decodeBody(bodies[0]).output_config).toEqual({ effort: "xhigh" });
+      expect(getSticky("sid:reasoning-test")?.accountId).toBe(home.id);
+      expect((await send(restricted.plaintextKey, "xhigh", true)).status).toBe(403);
+      expect((await send(restricted.plaintextKey, "max", false)).status).toBe(403);
+
+      status = 400;
+      const other = await send(open.plaintextKey, "max", true);
+      expect(other.status).toBe(400);
+      await other.text();
+      expect(bodies).toHaveLength(2);
+      const logs = listRequests({ limit: 10, offset: 0, model }).entries;
+      expect(logs[0]).toMatchObject({
+        api_key_id: open.apiKey.id, reasoning_level: "max", ultracode: true, outcome: "upstream_error", raw_request_body: null,
+      });
+      expect(logs[1]).toMatchObject({
+        api_key_id: restricted.apiKey.id, reasoning_level: "xhigh", ultracode: false, outcome: "ok", raw_request_body: null,
+      });
+    } finally {
+      restore();
+    }
+  });
+
   test("new chats are refused when every available account is draining", async () => {
     const now = Date.now();
     for (const account of listAccounts()) {

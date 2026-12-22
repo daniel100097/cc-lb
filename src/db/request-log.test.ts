@@ -11,6 +11,7 @@ process.env.CLAUDE_ACCOUNTS_DIR = accountsDir;
 
 const { createAccount } = await import("./accounts");
 const {
+  listRecentRequests,
   listRequestModels,
   listRequestOutcomes,
   listRequests,
@@ -42,6 +43,8 @@ describe("request log repository", () => {
       ts: now,
       status: 200,
       model: "claude-sonnet-4",
+      reasoningLevel: "xhigh",
+      ultracode: true,
       outcome: "ok",
       method: "POST",
       path: "/v1/messages",
@@ -78,6 +81,9 @@ describe("request log repository", () => {
     const page = listRequests({ limit: 10, offset: 0, accountId: account.id });
     expect(page.total).toBe(1);
     expect(page.entries[0]?.account_name).toBe("Primary");
+    expect(page.entries[0]).toMatchObject({ reasoning_level: "xhigh", ultracode: true });
+    expect(listRecentRequests(1)[0]).toMatchObject({ id, reasoning_level: "xhigh", ultracode: true });
+    expect(listRequests({ limit: 1, offset: 0, search: "Ultracode" }).entries[0]?.id).toBe(id);
     expect(page.entries[0]?.input_tokens).toBe(100);
     expect(page.entries[0]?.failover_attempt).toBe(1);
     expect(page.entries[0]?.upstream_request_id).toBe("req_123");
@@ -89,6 +95,7 @@ describe("request log repository", () => {
     const searched = listRequests({ limit: 10, offset: 0, search: "db-request-log-unique" });
     expect(searched.total).toBe(1);
     expect(searched.entries[0]?.outcome).toBe("network_error");
+    expect(searched.entries[0]).toMatchObject({ reasoning_level: null, ultracode: false });
     const matchingRecent = listRequests({ limit: 10, offset: 0, since: now - 10_000, until: now + 1 });
     expect(matchingRecent.total).toBe(2);
     expect(listRequestModels()).toContain("claude-sonnet-4");

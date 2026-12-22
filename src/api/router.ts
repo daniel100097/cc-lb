@@ -8,6 +8,7 @@ import {
   readCredentialsFile,
 } from "../anthropic/account-config";
 import { probeAccount, probeTmuxSessionName } from "../anthropic/account-probe";
+import { REASONING_LEVELS } from "../anthropic/reasoning";
 import { killTmuxSession } from "../anthropic/tmux-driver";
 import type { UsageWindow } from "../anthropic/usage-panel";
 import { STRATEGIES } from "../balancer/strategies";
@@ -137,6 +138,11 @@ const apiKeyCreateSchema = z
     expiresAt: z.number().int().nullable().optional(),
     allowedModels: z.array(z.string().trim().min(1).max(120)).max(100).nullable().optional(),
     blockedModels: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
+    blockedReasoningLevels: z
+      .array(z.string().trim().toLowerCase().pipe(z.enum(REASONING_LEVELS)))
+      .max(REASONING_LEVELS.length)
+      .optional(),
+    blockUltracode: z.boolean().optional(),
     trafficClass: z.string().trim().min(1).max(80).optional(),
     accountScopeEnabled: z.boolean().optional(),
     assignedAccountIds: z.array(z.string().min(1)).max(500).optional(),
@@ -310,6 +316,8 @@ export const appRouter = router({
         expires_at: input.expiresAt ?? null,
         allowed_models: input.allowedModels ?? null,
         blocked_models: input.blockedModels ?? [],
+        blocked_reasoning_levels: input.blockedReasoningLevels,
+        block_ultracode: input.blockUltracode,
         traffic_class: input.trafficClass,
         account_scope_enabled: input.accountScopeEnabled ? 1 : 0,
         assigned_account_ids: input.assignedAccountIds ?? [],
@@ -327,6 +335,8 @@ export const appRouter = router({
         expires_at: input.expiresAt,
         allowed_models: input.allowedModels,
         blocked_models: input.blockedModels,
+        blocked_reasoning_levels: input.blockedReasoningLevels,
+        block_ultracode: input.blockUltracode,
         traffic_class: input.trafficClass,
         account_scope_enabled:
           input.accountScopeEnabled === undefined ? undefined : input.accountScopeEnabled ? 1 : 0,
@@ -548,6 +558,8 @@ function toPublicRequestLogEntry(entry: RequestLogEntry) {
     ts: entry.ts,
     status: entry.status,
     model: entry.model,
+    reasoningLevel: entry.reasoning_level,
+    ultracode: entry.ultracode,
     outcome: entry.outcome ?? "unknown",
     method: entry.method,
     path: entry.path,
@@ -580,6 +592,8 @@ function toPublicApiKey(apiKey: ApiKey, usage = emptyUsageSummary()) {
     expiresAt: apiKey.expires_at,
     allowedModels: apiKey.allowed_models,
     blockedModels: apiKey.blocked_models,
+    blockedReasoningLevels: apiKey.blocked_reasoning_levels,
+    blockUltracode: apiKey.block_ultracode,
     trafficClass: apiKey.traffic_class,
     accountScopeEnabled: apiKey.account_scope_enabled === 1,
     assignedAccountIds: apiKey.assigned_account_ids,

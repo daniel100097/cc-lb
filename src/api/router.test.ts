@@ -231,6 +231,8 @@ describe("appRouter requests", () => {
       ts: now,
       status: 200,
       model: "claude-router-unique",
+      reasoningLevel: "high",
+      ultracode: true,
       outcome: "ok",
       method: "POST",
       path: "/v1/messages",
@@ -272,6 +274,8 @@ describe("appRouter requests", () => {
       accountId: account.id,
       accountName: "Request owner",
       model: "claude-router-unique",
+      reasoningLevel: "high",
+      ultracode: true,
       outcome: "ok",
       inputTokens: 11,
       outputTokens: 13,
@@ -289,6 +293,27 @@ describe("appRouter requests", () => {
 });
 
 describe("appRouter api keys", () => {
+  test("persists independent reasoning and Ultracode restrictions until cleared", async () => {
+    const { apiKey } = await caller.apiKeys.create({
+      name: "Restricted reasoning",
+      blockedReasoningLevels: [" MAX ", "max"],
+      blockUltracode: true,
+    });
+    const id = apiKey.id;
+    expect(apiKey.blockedReasoningLevels).toEqual(["max"]);
+    expect(apiKey.blockUltracode).toBe(true);
+    await caller.apiKeys.update({ id, blockedReasoningLevels: ["low", "xhigh"] });
+    await caller.apiKeys.update({ id, name: "Renamed", blockedModels: ["claude-opus-*"] });
+    const restrictions = { blockedReasoningLevels: ["low", "xhigh"], blockUltracode: true };
+    expect((await caller.apiKeys.regenerate({ id })).apiKey).toMatchObject(restrictions);
+    expect((await caller.apiKeys.list()).find((key) => key.id === id)).toMatchObject(restrictions);
+    await expect(caller.apiKeys.update({ id, blockedReasoningLevels: ["typo"] })).rejects.toThrow();
+
+    const defaults = { blockedReasoningLevels: [], blockUltracode: false };
+    expect(await caller.apiKeys.update({ id, ...defaults })).toMatchObject({ ...defaults, blockedModels: ["claude-opus-*"] });
+    expect((await caller.apiKeys.create({ name: "Unrestricted" })).apiKey).toMatchObject(defaults);
+  });
+
   test("creates and updates a key's model blocklist", async () => {
     const created = await caller.apiKeys.create({ name: "Router blocklist", blockedModels: ["claude-fable-5-2"] });
     expect(created.apiKey.blockedModels).toEqual(["claude-fable-5-2"]);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -10,6 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
+import { reasoningFromBody } from "../../../src/anthropic/reasoning";
 
 export function AccountTerminal({ account }: { account: { id: string; name: string } }) {
   const [open, setOpen] = useState(false);
@@ -298,6 +299,7 @@ function TerminalSession({ accountId }: { accountId: string }) {
                 <details key={entry.id} className="rounded-md border">
                   <summary className="cursor-pointer break-all px-3 py-2 font-mono focus-visible:outline-2 focus-visible:outline-offset-2">
                     {entry.responseStatus ?? "Pending"} {entry.method} {entry.url}
+                    <TrafficReasoning body={entry.requestBody} />
                     {!entry.complete && entry.responseStatus !== null ? " · Streaming / in progress" : ""}
                     {entry.truncated ? " · Truncated" : ""}
                   </summary>
@@ -360,6 +362,17 @@ type TerminalTraffic = {
     truncated: boolean;
   }[];
 };
+
+// A recording is polled while the response streams. Parse only when the request changes.
+const TrafficReasoning = memo(function TrafficReasoning({ body }: { body: string }) {
+  try {
+    const { reasoningLevel, ultracode } = reasoningFromBody(JSON.parse(body));
+    return <>{reasoningLevel ? ` · ${reasoningLevel} effort` : ""}{ultracode ? " · Ultracode" : ""}</>;
+  } catch {
+    // Recordings can be incomplete, truncated, or non-JSON.
+    return null;
+  }
+});
 
 function TrafficBody({ title, body }: { title: string; body: string }) {
   let formatted = body;

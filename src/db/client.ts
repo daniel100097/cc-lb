@@ -180,6 +180,8 @@ function migrate() {
     if (!applied.has(migration.id)) tx(migration);
   }
   ensureColumn("request_log", "api_key_id", "TEXT");
+  ensureColumn("request_log", "reasoning_level", "TEXT");
+  ensureColumn("request_log", "ultracode", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("request_log", "raw_request_headers", "TEXT");
   ensureColumn("request_log", "raw_request_body", "TEXT");
   ensureColumn("request_log", "raw_upstream_request_headers", "TEXT");
@@ -197,6 +199,8 @@ function migrate() {
   ensureColumn("accounts", "draining", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("accounts", "fast_mode_disabled", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("api_keys", "blocked_models", "TEXT");
+  ensureColumn("api_keys", "blocked_reasoning_levels", "TEXT");
+  ensureColumn("api_keys", "block_ultracode", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("sticky_sessions", "status", "TEXT NOT NULL DEFAULT 'active'");
   ensureColumn("sticky_sessions", "client_device_id", "TEXT");
   enforceStrictChatSessionRows();

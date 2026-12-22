@@ -7,6 +7,7 @@ import {
   prepareRequestHeaders,
   sanitizeResponseHeaders,
 } from "../anthropic/headers";
+import { reasoningFromBody, type RequestReasoning } from "../anthropic/reasoning";
 import { getValidAccessToken } from "../anthropic/token-manager";
 import { isStrategyName, selectAccount } from "../balancer/strategies";
 import {
@@ -158,6 +159,17 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
   // Checked before any account or sticky work so a refused request never
   // claims a session home.
   if (proxyAuth.apiKey && apiKeyBlocksModel(proxyAuth.apiKey, model)) return modelBlocked(model);
+  const reasoning = reasoningFromBody(parsedBody);
+  if (reasoning.reasoningLevel && proxyAuth.apiKey?.blocked_reasoning_levels.includes(reasoning.reasoningLevel)) {
+    return proxyAuthError(
+      403,
+      "reasoning_level_blocked",
+      `Reasoning level ${reasoning.reasoningLevel} is disabled for this API key.`,
+    );
+  }
+  if (reasoning.ultracode && proxyAuth.apiKey?.block_ultracode) {
+    return proxyAuthError(403, "ultracode_blocked", "Ultracode is disabled for this API key.");
+  }
   const accounts = listAccountsFor(proxyAuth.apiKey);
   const sessionId = stickyKey.slice("sid:".length);
   const hasDeviceIdSignal = req.headers.has(DEVICE_ID_HEADER) || bodySignals.hasDeviceId;
@@ -272,6 +284,7 @@ export async function handleProxy(req: Request, url: URL): Promise<Response> {
         method: req.method,
         path: `${url.pathname}${url.search}`,
         model,
+        reasoning,
         apiKeyId: proxyAuth.apiKey?.id ?? null,
         failoverAttempt,
         parsedBody,
@@ -319,23 +332,27 @@ async function attempt(
 ): Promise<Response | null> {
   const attemptStartedAt = performance.now();
   const now = Date.now();
+  const logFields = {
+    accountId: account.id,
+    apiKeyId: context.apiKeyId,
+    ts: now,
+    model: context.model,
+    ...context.reasoning,
+    method: context.method,
+    path: context.path,
+    failoverAttempt: context.failoverAttempt,
+    ...rawRequestFields(context.rawRequest),
+  };
   let accessToken: string;
   try {
     accessToken = await getValidAccessToken(account);
   } catch (error) {
     logRequest({
-      accountId: account.id,
-      apiKeyId: context.apiKeyId,
-      ts: now,
+      ...logFields,
       status: null,
-      model: context.model,
       outcome: "token_error",
-      method: context.method,
-      path: context.path,
-      failoverAttempt: context.failoverAttempt,
       totalMs: elapsedMs(attemptStartedAt),
       error: errorMessage(error),
-      ...rawRequestFields(context.rawRequest),
     });
     return null;
   }
@@ -397,18 +414,11 @@ async function attempt(
     }
   } catch (error) {
     logRequest({
-      accountId: account.id,
-      apiKeyId: context.apiKeyId,
-      ts: now,
+      ...logFields,
       status: null,
-      model: context.model,
       outcome: req.signal.aborted ? "client_abort" : "network_error",
-      method: context.method,
-      path: context.path,
-      failoverAttempt: context.failoverAttempt,
       totalMs: elapsedMs(attemptStartedAt),
       error: errorMessage(error),
-      ...rawRequestFields(context.rawRequest),
       ...rawUpstreamRequestFields(rawUpstreamRequest),
     });
     return null;
@@ -419,19 +429,12 @@ async function attempt(
     updateAccount(account.id, { needs_reauth: 1 });
     account.needs_reauth = 1;
     logRequest({
-      accountId: account.id,
-      apiKeyId: context.apiKeyId,
-      ts: now,
+      ...logFields,
       status: 401,
-      model: context.model,
       outcome: "unauthorized",
-      method: context.method,
-      path: context.path,
-      failoverAttempt: context.failoverAttempt,
       latencyMs,
       totalMs: elapsedMs(attemptStartedAt),
       upstreamRequestId: upstream.headers.get("request-id"),
-      ...rawRequestFields(context.rawRequest),
       ...rawUpstreamRequestFields(rawUpstreamRequest),
       ...rawResponseFields(rawResponse),
     });
@@ -445,20 +448,13 @@ async function attempt(
       // Model/beta-scoped credit exhaustion — other models on this account still
       // work, so fail over without benching the account.
       logRequest({
-        accountId: account.id,
-        apiKeyId: context.apiKeyId,
-        ts: now,
+        ...logFields,
         status: upstream.status,
-        model: context.model,
         outcome: "rate_limited",
-        method: context.method,
-        path: context.path,
-        failoverAttempt: context.failoverAttempt,
         latencyMs,
         totalMs: elapsedMs(attemptStartedAt),
         upstreamRequestId: upstream.headers.get("request-id"),
         error: "out_of_credits",
-        ...rawRequestFields(context.rawRequest),
         ...rawUpstreamRequestFields(rawUpstreamRequest),
         ...rawResponseFields(rawResponse),
       });
@@ -467,20 +463,13 @@ async function attempt(
     }
     applyCooldown(account, info, settings, Date.now());
     logRequest({
-      accountId: account.id,
-      apiKeyId: context.apiKeyId,
-      ts: now,
+      ...logFields,
       status: upstream.status,
-      model: context.model,
       outcome: "rate_limited",
-      method: context.method,
-      path: context.path,
-      failoverAttempt: context.failoverAttempt,
       latencyMs,
       totalMs: elapsedMs(attemptStartedAt),
       upstreamRequestId: upstream.headers.get("request-id"),
       error: info.status,
-      ...rawRequestFields(context.rawRequest),
       ...rawUpstreamRequestFields(rawUpstreamRequest),
       ...rawResponseFields(rawResponse),
     });
@@ -492,19 +481,12 @@ async function attempt(
   clearRateLimit(account, Date.now());
   const responseHeaders = sanitizeResponseHeaders(upstream.headers);
   const logId = logRequest({
-    accountId: account.id,
-    apiKeyId: context.apiKeyId,
-    ts: now,
+    ...logFields,
     status: upstream.status,
-    model: context.model,
     outcome: upstream.status >= 400 ? "upstream_error" : "ok",
-    method: context.method,
-    path: context.path,
-    failoverAttempt: context.failoverAttempt,
     latencyMs,
     upstreamRequestId: upstream.headers.get("request-id"),
     costUsd: billingCostUsd(upstream.headers),
-    ...rawRequestFields(context.rawRequest),
     ...rawUpstreamRequestFields(rawUpstreamRequest),
     ...rawResponseFields(
       context.rawRequest
@@ -697,6 +679,7 @@ interface AttemptContext {
   method: string;
   path: string;
   model: string | null;
+  reasoning: RequestReasoning;
   apiKeyId: string | null;
   failoverAttempt: number;
   parsedBody: unknown;

@@ -9,6 +9,8 @@ export interface RequestLogInput {
   ts: number;
   status: number | null;
   model?: string | null;
+  reasoningLevel?: string | null;
+  ultracode?: boolean;
   outcome: string;
   method?: string | null;
   path?: string | null;
@@ -52,6 +54,8 @@ export interface RecentRequestLog {
   ts: number;
   status: number | null;
   model: string | null;
+  reasoning_level: string | null;
+  ultracode: boolean;
   outcome: string | null;
 }
 
@@ -69,6 +73,8 @@ export interface RequestLogEntry {
   ts: number;
   status: number | null;
   model: string | null;
+  reasoning_level: string | null;
+  ultracode: boolean;
   outcome: string | null;
   method: string | null;
   path: string | null;
@@ -116,6 +122,8 @@ export function logRequest(input: RequestLogInput): number {
       ts: input.ts,
       status: input.status,
       model: input.model ?? null,
+      reasoningLevel: input.reasoningLevel ?? null,
+      ultracode: input.ultracode ?? false,
       outcome: input.outcome,
       method: input.method ?? null,
       path: input.path ?? null,
@@ -177,6 +185,8 @@ export function listRecentRequests(limit: number): RecentRequestLog[] {
       ts: requestLog.ts,
       status: requestLog.status,
       model: requestLog.model,
+      reasoning_level: requestLog.reasoningLevel,
+      ultracode: requestLog.ultracode,
       outcome: requestLog.outcome,
     })
     .from(requestLog)
@@ -280,6 +290,8 @@ function requestSelectFields() {
     ts: requestLog.ts,
     status: requestLog.status,
     model: requestLog.model,
+    reasoningLevel: requestLog.reasoningLevel,
+    ultracode: requestLog.ultracode,
     outcome: requestLog.outcome,
     method: requestLog.method,
     path: requestLog.path,
@@ -312,6 +324,8 @@ function toRequestLogEntry(row: RequestRow): RequestLogEntry {
     ts: row.ts,
     status: row.status,
     model: row.model,
+    reasoning_level: row.reasoningLevel,
+    ultracode: row.ultracode,
     outcome: row.outcome,
     method: row.method,
     path: row.path,
@@ -343,6 +357,8 @@ interface RequestRow {
   ts: number;
   status: number | null;
   model: string | null;
+  reasoningLevel: string | null;
+  ultracode: boolean;
   outcome: string | null;
   method: string | null;
   path: string | null;
@@ -378,6 +394,8 @@ function buildWhere(filter: RequestLogFilter): SQL | undefined {
     const searchCondition = or(
       like(requestLog.path, term),
       like(requestLog.model, term),
+      like(requestLog.reasoningLevel, term),
+      filter.search.toLowerCase() === "ultracode" ? eq(requestLog.ultracode, true) : undefined,
       like(requestLog.error, term),
     );
     if (searchCondition) conditions.push(searchCondition);

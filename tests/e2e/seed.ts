@@ -74,6 +74,8 @@ const okLogId = logRequest({
   ts: now - 20_000,
   status: 200,
   model: "claude-sonnet-e2e",
+  reasoningLevel: "xhigh",
+  ultracode: true,
   outcome: "ok",
   method: "POST",
   path: "/v1/messages",
