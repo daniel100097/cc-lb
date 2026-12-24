@@ -1296,6 +1296,62 @@ describe("handleProxy", () => {
     }
   });
 
+  test("an overload on the account being drained benches it briefly, not until its weekly reset", async () => {
+    const now = Date.now();
+    const hour = 60 * 60 * 1000;
+    for (const account of listAccounts()) updateAccount(account.id, { paused: 1 });
+    const soon = createAccount({ name: "Overloaded soon reset", priority: 1 });
+    const late = createAccount({ name: "Overloaded late reset", priority: 0 });
+    for (const account of [soon, late]) seedAccountCredentials(account.id);
+    const soonReset = Math.floor((now + 64 * hour) / 1000) * 1000;
+    updateAccount(soon.id, { rate_limit_7d_reset: soonReset, rate_limit_7d_utilization: 0.8 });
+    updateAccount(late.id, { rate_limit_7d_reset: now + 83 * hour, rate_limit_7d_utilization: 0.19 });
+    patchSettings({ strategy: "weekly_reset_drain" });
+    let overloaded = true;
+    const { restore } = captureFetch(() =>
+      overloaded
+        ? Response.json({ type: "error" }, {
+            status: 529,
+            headers: {
+              "retry-after": "5",
+              "anthropic-ratelimit-unified-status": "allowed_warning",
+              "anthropic-ratelimit-unified-representative-claim": "seven_day",
+              "anthropic-ratelimit-unified-reset": String(soonReset / 1000),
+            },
+          })
+        : Response.json({ usage: { input_tokens: 1, output_tokens: 2 } }),
+    );
+    const send = async (sessionId: string) => {
+      const response = await handleProxy(
+        new Request("http://cc-lb.test/v1/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-claude-code-session-id": sessionId },
+          body: JSON.stringify({ model: "claude-drain-overload", messages: [] }),
+        }),
+        new URL("http://cc-lb.test/v1/messages"),
+      );
+      await response.text();
+      return getSticky(`sid:${sessionId}`)?.accountId;
+    };
+
+    try {
+      expect(await send("drain-overload-1")).toBe(soon.id);
+      const benched = getAccount(soon.id);
+      expect(benched?.rate_limited_until).toBeGreaterThan(now);
+      expect(benched?.rate_limited_until).toBeLessThan(now + 5 * 60_000);
+      expect(benched?.rate_limit_reset).toBe(soonReset);
+
+      overloaded = false;
+      expect(await send("drain-overload-2")).toBe(late.id);
+      // Cooldown over: the soonest weekly reset fills again.
+      updateAccount(soon.id, { rate_limited_until: Date.now() - 1 });
+      expect(await send("drain-overload-3")).toBe(soon.id);
+    } finally {
+      patchSettings({ strategy: "priority" });
+      restore();
+    }
+  });
+
   test("fast-mode requests run at standard speed on accounts with fast mode disabled", async () => {
     const now = Date.now();
     for (const account of listAccounts()) {

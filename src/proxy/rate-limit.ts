@@ -3,6 +3,8 @@ import { updateAccount } from "../db/accounts";
 import type { Settings } from "../db/settings";
 
 const HARD_LIMIT_STATUSES = new Set(["rate_limited", "blocked", "queueing_hard", "payment_required"]);
+/** Soft statuses: the quota still has room, so a 429/529 carrying one is not a quota hit. */
+const SOFT_LIMIT_STATUSES = new Set(["allowed", "allowed_warning", "queueing_soft"]);
 const MAX_RESET_MS = 24 * 60 * 60 * 1000;
 /** A 7d window reset can legitimately sit almost a week out. */
 const MAX_WINDOW_RESET_MS = 8 * 24 * 60 * 60 * 1000;
@@ -17,7 +19,10 @@ export interface RateLimitWindow {
 export interface RateLimitInfo {
   isRateLimited: boolean;
   status: string | null;
-  resetTime: number | null; // ms epoch, or null if unknown
+  /** When this account may be tried again after a limit (ms epoch), or null if unknown. */
+  resetTime: number | null;
+  /** When the representative quota window resets (ms epoch), or null if not reported. */
+  windowReset: number | null;
   remaining: number | null;
   fiveHour: RateLimitWindow;
   sevenDay: RateLimitWindow;
@@ -63,10 +68,15 @@ export function parseRateLimit(res: Response, now: number): RateLimitInfo {
   const outOfCredits =
     is429 && res.headers.get("anthropic-ratelimit-unified-overage-disabled-reason") === "out_of_credits";
 
-  let resetTime: number | null = null;
-  if (resetHeader) {
-    resetTime = clampResetTime(Number(resetHeader) * 1000, now);
-  }
+  const windowResetMs = resetHeader ? Number(resetHeader) * 1000 : NaN;
+  const windowReset = clampResetTime(windowResetMs, now, MAX_WINDOW_RESET_MS);
+
+  // unified-reset is when the quota window rolls over (days out once the weekly
+  // window is the representative one). It only says when to retry if the quota
+  // itself was hit; an overload or burst limit must not bench the account on it.
+  const softStatus = status !== null && SOFT_LIMIT_STATUSES.has(status);
+  const quotaHit = hardStatus || (is429 && !softStatus);
+  let resetTime: number | null = quotaHit ? clampResetTime(windowResetMs, now) : null;
   if (resetTime === null && (is429 || is529)) {
     const retryAfter = res.headers.get("retry-after");
     if (retryAfter) {
@@ -84,17 +94,19 @@ export function parseRateLimit(res: Response, now: number): RateLimitInfo {
     if (resetTime === null && is429) resetTime = now + MIN_COOLDOWN_FLOOR_MS;
   }
 
-  return { isRateLimited, status: status ?? null, resetTime, remaining, fiveHour, sevenDay, outOfCredits };
+  return { isRateLimited, status: status ?? null, resetTime, windowReset, remaining, fiveHour, sevenDay, outOfCredits };
 }
 
 /** Only overwrite a window's slot when this response actually reported it. */
 function windowPatch(info: RateLimitInfo) {
   const patch: {
+    rate_limit_reset?: number | null;
     rate_limit_5h_utilization?: number | null;
     rate_limit_5h_reset?: number | null;
     rate_limit_7d_utilization?: number | null;
     rate_limit_7d_reset?: number | null;
   } = {};
+  if (info.windowReset !== null) patch.rate_limit_reset = info.windowReset;
   if (info.fiveHour.utilization !== null) {
     patch.rate_limit_5h_utilization = info.fiveHour.utilization;
     patch.rate_limit_5h_reset = info.fiveHour.reset;
@@ -130,7 +142,6 @@ export function applyCooldown(
     rate_limited_until: cooldownUntil,
     consecutive_rate_limits: n,
     rate_limit_status: info.status,
-    rate_limit_reset: info.resetTime,
     rate_limit_remaining: info.remaining,
     ...windowPatch(info),
   });
@@ -141,10 +152,9 @@ export function applyCooldown(
 /** Persist rate-limit metadata on any response carrying a status header. */
 export function recordMetadata(account: Account, info: RateLimitInfo): void {
   const hasWindowData = info.fiveHour.utilization !== null || info.sevenDay.utilization !== null;
-  if (info.status === null && info.resetTime === null && info.remaining === null && !hasWindowData) return;
+  if (info.status === null && info.windowReset === null && info.remaining === null && !hasWindowData) return;
   updateAccount(account.id, {
     rate_limit_status: info.status,
-    rate_limit_reset: info.resetTime,
     rate_limit_remaining: info.remaining,
     ...windowPatch(info),
   });

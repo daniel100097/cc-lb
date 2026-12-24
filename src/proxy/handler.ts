@@ -1132,6 +1132,7 @@ function captureUsageInBackground(input: UsageCaptureInput): void {
             isRateLimited: true,
             status: streamLimitError,
             resetTime: null,
+            windowReset: null,
             remaining: null,
             fiveHour: { utilization: null, reset: null },
             sevenDay: { utilization: null, reset: null },

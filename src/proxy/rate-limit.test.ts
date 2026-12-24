@@ -70,6 +70,48 @@ describe("parseRateLimit", () => {
     expect(info.resetTime).toBe(now + 24 * 60 * 60 * 1000);
   });
 
+  // Past ~75% weekly use upstream reports the weekly window as representative,
+  // so unified-reset sits days out on every response, overloads included.
+  const weeklyReset = now + 64 * 60 * 60 * 1000;
+  const weeklyWarning = {
+    "anthropic-ratelimit-unified-status": "allowed_warning",
+    "anthropic-ratelimit-unified-representative-claim": "seven_day",
+    "anthropic-ratelimit-unified-reset": String(weeklyReset / 1000),
+  };
+
+  test("does not bench on the weekly reset when the quota was not hit", () => {
+    for (const status of [429, 529]) {
+      const info = parseRateLimit(
+        new Response("busy", { status, headers: { ...weeklyWarning, "retry-after": "5" } }),
+        now,
+      );
+      expect(info.isRateLimited).toBe(true);
+      expect(info.resetTime).toBe(now + 5_000);
+      expect(info.windowReset).toBe(weeklyReset);
+    }
+    expect(parseRateLimit(new Response("busy", { status: 429, headers: weeklyWarning }), now).resetTime).toBe(
+      now + MIN_COOLDOWN_FLOOR_MS,
+    );
+    expect(parseRateLimit(new Response("busy", { status: 529, headers: weeklyWarning }), now).resetTime).toBeNull();
+  });
+
+  test("still benches on the reset when the quota is exhausted", () => {
+    const info = parseRateLimit(
+      new Response("limited", {
+        status: 429,
+        headers: { ...weeklyWarning, "anthropic-ratelimit-unified-status": "rejected", "retry-after": "5" },
+      }),
+      now,
+    );
+    expect(info.resetTime).toBe(now + 24 * 60 * 60 * 1000);
+  });
+
+  test("reports the real weekly reset on successful responses", () => {
+    const info = parseRateLimit(new Response("ok", { status: 200, headers: weeklyWarning }), now);
+    expect(info.isRateLimited).toBe(false);
+    expect(info.windowReset).toBe(weeklyReset);
+  });
+
   test("does not invent a default cooldown for headerless overloads", () => {
     const info = parseRateLimit(new Response("overload", { status: 529 }), now);
     expect(info.isRateLimited).toBe(true);
@@ -204,6 +246,7 @@ describe("applyCooldown", () => {
   const baseInfo = {
     isRateLimited: true,
     status: "rate_limited",
+    windowReset: null,
     remaining: 0,
     fiveHour: noWindow,
     sevenDay: noWindow,
@@ -244,8 +287,9 @@ describe("applyCooldown", () => {
 
   test("persists counter and metadata on the reset path", () => {
     const account = makeAccount();
-    applyCooldown(account, { ...baseInfo, resetTime: now + 600_000 }, DEFAULT_SETTINGS, now);
-    applyCooldown(account, { ...baseInfo, resetTime: now + 600_000 }, DEFAULT_SETTINGS, now);
+    const info = { ...baseInfo, resetTime: now + 600_000, windowReset: now + 600_000 };
+    applyCooldown(account, info, DEFAULT_SETTINGS, now);
+    applyCooldown(account, info, DEFAULT_SETTINGS, now);
     const stored = getAccount(account.id);
     expect(stored?.consecutive_rate_limits).toBe(2);
     expect(stored?.rate_limit_status).toBe("rate_limited");
@@ -262,7 +306,8 @@ describe("recordMetadata", () => {
     recordMetadata(account, {
       isRateLimited: false,
       status: "allowed",
-      resetTime: now + 3_600_000,
+      resetTime: null,
+      windowReset: now + 3_600_000,
       remaining: null,
       fiveHour: { utilization: 0.16, reset: now + 3_600_000 },
       sevenDay: { utilization: 0.11, reset: now + 6 * 24 * 3_600_000 },
@@ -281,6 +326,7 @@ describe("recordMetadata", () => {
       isRateLimited: false,
       status: "allowed",
       resetTime: null,
+      windowReset: now + 3_600_000,
       remaining: null,
       fiveHour: { utilization: 0.5, reset: now + 3_600_000 },
       sevenDay: { utilization: 0.2, reset: now + 6 * 24 * 3_600_000 },
@@ -290,12 +336,14 @@ describe("recordMetadata", () => {
       isRateLimited: false,
       status: "allowed",
       resetTime: null,
+      windowReset: null,
       remaining: null,
       fiveHour: noWindow,
       sevenDay: noWindow,
       outOfCredits: false,
     });
     const stored = getAccount(account.id);
+    expect(stored?.rate_limit_reset).toBe(now + 3_600_000);
     expect(stored?.rate_limit_5h_utilization).toBe(0.5);
     expect(stored?.rate_limit_7d_utilization).toBe(0.2);
   });
