@@ -1,3 +1,5 @@
+<img src="frontend/public/favicon.svg" width="64" height="64" alt="cc-lb logo">
+
 # cc-lb
 
 Local load balancer and dashboard for Claude Code OAuth accounts.
